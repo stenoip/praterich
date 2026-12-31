@@ -125,8 +125,7 @@ function getPlayIntegrityClient() {
                 getSubjectToken: function () {
                     return getVercelOidcToken();
                 }
-            },
-            scopes: ['https://www.googleapis.com/auth/playintegrity']
+            }
         });
         if (!authClient) {
             throw new Error('Could not initialize Google Cloud Workload Identity credentials.');
