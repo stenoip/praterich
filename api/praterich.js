@@ -1,14 +1,13 @@
 /* Copyright Stenoip Company. All rights reserved.
 
-Copy this handler into the Praterich Vercel API project after installing
-google-auth-library. Web origins remain usable without Play Integrity; Android
-Capacitor requests are verified before any model or context work is performed.
+
 */
 
 import fs from 'fs/promises';
 import path from 'path';
 import { createHash } from 'crypto';
-import { GoogleAuth } from 'google-auth-library';
+import { ExternalAccountClient } from 'google-auth-library';
+import { getVercelOidcToken } from '@vercel/oidc';
 import Parser from 'rss-parser';
 
 var parser = new Parser();
@@ -19,20 +18,16 @@ var NEWS_FEEDS = {
 var TIMEZONE = 'America/New_York';
 var MAX_RETRIES = 3;
 var RETRY_DELAY = 5000;
-
 var GROQ_MODEL_ID = 'qwen/qwen3.8-27b';
 var GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 var PLAY_INTEGRITY_API = 'https://playintegrity.googleapis.com/v1';
 var PLAY_INTEGRITY_PACKAGE = 'com.stenoip.oodles';
 var ANDROID_APP_ORIGIN = 'http://localhost';
 var INTEGRITY_TOKEN_MAX_AGE_MS = 5 * 60 * 1000;
-
 var MAX_CONTEXT_LENGTH = 2000;
 var NEWS_CACHE_EXPIRY_MS = 15 * 60 * 1000;
-var newsCache = {
-    content: null,
-    timestamp: 0
-};
+
+var newsCache = { content: null, timestamp: 0 };
 var playIntegrityClientPromise = null;
 
 async function getSiteContentFromFile() {
@@ -61,7 +56,6 @@ async function getNewsContent() {
             });
             return sourceNews;
         });
-
         var newsResults = await Promise.all(allNewsPromises);
         newsText += newsResults.join('');
         newsCache.content = newsText;
@@ -75,8 +69,8 @@ async function getNewsContent() {
 
 function convertPartsToGroqContent(parts) {
     if (!parts || !Array.isArray(parts) || parts.length === 0) return '';
-
     var contentArray = [];
+
     parts.forEach(function (part) {
         if (part.text && part.text.trim() !== '') {
             contentArray.push({ type: 'text', text: part.text });
@@ -106,27 +100,38 @@ function sha256Base64Url(value) {
         .replace(/=+$/g, '');
 }
 
-async function getPlayIntegrityClient() {
-    var serviceAccountJson = process.env.PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON;
-    if (!serviceAccountJson) {
-        throw new Error('PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON is not configured.');
-    }
-
+function getPlayIntegrityClient() {
     if (!playIntegrityClientPromise) {
-        var credentials;
-        try {
-            credentials = JSON.parse(serviceAccountJson);
-        } catch (error) {
-            throw new Error('PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON is not valid JSON.');
+        var projectNumber = process.env.GCP_PROJECT_NUMBER;
+        var serviceAccountEmail = process.env.GCP_SERVICE_ACCOUNT_EMAIL;
+        var poolId = process.env.GCP_WORKLOAD_IDENTITY_POOL_ID;
+        var providerId = process.env.GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID;
+        if (!projectNumber || !serviceAccountEmail || !poolId || !providerId) {
+            throw new Error('Vercel OIDC Workload Identity environment variables are not configured.');
         }
 
-        playIntegrityClientPromise = new GoogleAuth({
-            credentials: credentials,
+        var audience = '//iam.googleapis.com/projects/' + projectNumber +
+            '/locations/global/workloadIdentityPools/' + poolId +
+            '/providers/' + providerId;
+        var authClient = ExternalAccountClient.fromJSON({
+            type: 'external_account',
+            audience: audience,
+            subject_token_type: 'urn:ietf:params:oauth:token-type:jwt',
+            token_url: 'https://sts.googleapis.com/v1/token',
+            service_account_impersonation_url:
+                'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' +
+                serviceAccountEmail + ':generateAccessToken',
+            subject_token_supplier: {
+                getSubjectToken: function () {
+                    return getVercelOidcToken();
+                }
+            },
             scopes: ['https://www.googleapis.com/auth/playintegrity']
-        }).getClient().catch(function (error) {
-            playIntegrityClientPromise = null;
-            throw error;
         });
+        if (!authClient) {
+            throw new Error('Could not initialize Google Cloud Workload Identity credentials.');
+        }
+        playIntegrityClientPromise = Promise.resolve(authClient);
     }
 
     return playIntegrityClientPromise;
@@ -172,7 +177,6 @@ async function verifyAndroidIntegrity(request) {
 async function fetchFromModelWithRetry(payload, reasoningEffort, retries) {
     retries = retries === undefined ? MAX_RETRIES : retries;
     var GROQ_API_KEY = process.env.GROQ_API_KEY;
-
     var requestBody = {
         messages: payload.messages,
         model: GROQ_MODEL_ID,
@@ -197,13 +201,11 @@ async function fetchFromModelWithRetry(payload, reasoningEffort, retries) {
             },
             body: JSON.stringify(requestBody)
         });
-
         var data = await response.json();
         if (!response.ok) {
             var errorMessage = data.error && data.error.message
                 ? data.error.message
                 : response.statusText;
-
             if (response.status === 429 && retries > 0) {
                 console.log('Groq Rate Limit (429). Retrying in ' + RETRY_DELAY / 1000 + 's...');
                 await new Promise(function (resolve) {
@@ -211,7 +213,6 @@ async function fetchFromModelWithRetry(payload, reasoningEffort, retries) {
                 });
                 return fetchFromModelWithRetry(payload, reasoningEffort, retries - 1);
             }
-
             var fetchError = new Error('Groq API Error (' + response.status + '): ' + errorMessage);
             fetchError.status = response.status;
             throw fetchError;
@@ -255,20 +256,20 @@ export default async function handler(request, response) {
         return response.status(405).send('Method Not Allowed');
     }
 
-    try {
-        if (origin === ANDROID_APP_ORIGIN || !origin) {
-            var integrityValid;
-            try {
-                integrityValid = await verifyAndroidIntegrity(request);
-            } catch (error) {
-                console.error('Play Integrity verification unavailable:', error.message);
-                return response.status(503).json({ error: 'Could not verify Android app integrity.' });
-            }
-            if (!integrityValid) {
-                return response.status(401).json({ error: 'Android app integrity check failed.' });
-            }
+    if (origin === ANDROID_APP_ORIGIN || !origin) {
+        var integrityValid;
+        try {
+            integrityValid = await verifyAndroidIntegrity(request);
+        } catch (error) {
+            console.error('Play Integrity verification unavailable:', error.message);
+            return response.status(503).json({ error: 'Could not verify Android app integrity.' });
         }
+        if (!integrityValid) {
+            return response.status(401).json({ error: 'Android app integrity check failed.' });
+        }
+    }
 
+    try {
         var GROQ_API_KEY = process.env.GROQ_API_KEY;
         if (!GROQ_API_KEY) {
             throw new Error('GROQ_API_KEY environment variable is not set.');
@@ -278,7 +279,6 @@ export default async function handler(request, response) {
         var contents = request.body.contents;
         var system_instruction = request.body.system_instruction;
         var reasoning_effort = request.body.reasoning_effort;
-
         var scrapedContent = await getSiteContentFromFile();
         var newsContent = await getNewsContent();
         var currentTime = new Date().toLocaleString('en-US', {
@@ -291,7 +291,6 @@ export default async function handler(request, response) {
             minute: '2-digit',
             second: '2-digit'
         });
-
         var trimmedContent = scrapedContent.length > MAX_CONTEXT_LENGTH
             ? scrapedContent.substring(0, MAX_CONTEXT_LENGTH) + '...\n[Content truncated to save tokens.]'
             : scrapedContent;
@@ -325,11 +324,7 @@ ${PRAT_CONTEXT_INJ}
 ----------------------------------
 `;
 
-        var messages = [{
-            role: 'system',
-            content: combinedSystemInstruction
-        }];
-
+        var messages = [{ role: 'system', content: combinedSystemInstruction }];
         if (contents && Array.isArray(contents)) {
             contents.forEach(function (msg) {
                 var role = msg.role === 'model' ? 'assistant' : 'user';
