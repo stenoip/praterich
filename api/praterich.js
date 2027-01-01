@@ -7,7 +7,6 @@ import fs from 'fs/promises';
 import path from 'path';
 import { createHash } from 'crypto';
 import { ExternalAccountClient } from 'google-auth-library';
-import { getVercelOidcToken } from '@vercel/oidc';
 import Parser from 'rss-parser';
 
 var parser = new Parser();
@@ -28,7 +27,6 @@ var MAX_CONTEXT_LENGTH = 2000;
 var NEWS_CACHE_EXPIRY_MS = 15 * 60 * 1000;
 
 var newsCache = { content: null, timestamp: 0 };
-var playIntegrityClientPromise = null;
 
 async function getSiteContentFromFile() {
     var filePath = path.join(process.cwd(), 'api', 'knowledge.txt');
@@ -100,40 +98,40 @@ function sha256Base64Url(value) {
         .replace(/=+$/g, '');
 }
 
-function getPlayIntegrityClient() {
-    if (!playIntegrityClientPromise) {
-        var projectNumber = process.env.GCP_PROJECT_NUMBER;
-        var serviceAccountEmail = process.env.GCP_SERVICE_ACCOUNT_EMAIL;
-        var poolId = process.env.GCP_WORKLOAD_IDENTITY_POOL_ID;
-        var providerId = process.env.GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID;
-        if (!projectNumber || !serviceAccountEmail || !poolId || !providerId) {
-            throw new Error('Vercel OIDC Workload Identity environment variables are not configured.');
-        }
-
-        var audience = '//iam.googleapis.com/projects/' + projectNumber +
-            '/locations/global/workloadIdentityPools/' + poolId +
-            '/providers/' + providerId;
-        var authClient = ExternalAccountClient.fromJSON({
-            type: 'external_account',
-            audience: audience,
-            subject_token_type: 'urn:ietf:params:oauth:token-type:jwt',
-            token_url: 'https://sts.googleapis.com/v1/token',
-            service_account_impersonation_url:
-                'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' +
-                serviceAccountEmail + ':generateAccessToken',
-            subject_token_supplier: {
-                getSubjectToken: function () {
-                    return getVercelOidcToken();
-                }
-            }
-        });
-        if (!authClient) {
-            throw new Error('Could not initialize Google Cloud Workload Identity credentials.');
-        }
-        playIntegrityClientPromise = Promise.resolve(authClient);
+function getPlayIntegrityClient(request) {
+    var projectNumber = process.env.GCP_PROJECT_NUMBER;
+    var serviceAccountEmail = process.env.GCP_SERVICE_ACCOUNT_EMAIL;
+    var poolId = process.env.GCP_WORKLOAD_IDENTITY_POOL_ID;
+    var providerId = process.env.GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID;
+    var vercelOidcToken = request.headers['x-vercel-oidc-token'];
+    if (!projectNumber || !serviceAccountEmail || !poolId || !providerId) {
+        throw new Error('Vercel OIDC Workload Identity environment variables are not configured.');
+    }
+    if (typeof vercelOidcToken !== 'string' || !vercelOidcToken) {
+        throw new Error('Vercel OIDC token header is missing; enable OIDC for this Vercel project.');
     }
 
-    return playIntegrityClientPromise;
+    var audience = '//iam.googleapis.com/projects/' + projectNumber +
+        '/locations/global/workloadIdentityPools/' + poolId +
+        '/providers/' + providerId;
+    var authClient = ExternalAccountClient.fromJSON({
+        type: 'external_account',
+        audience: audience,
+        subject_token_type: 'urn:ietf:params:oauth:token-type:jwt',
+        token_url: 'https://sts.googleapis.com/v1/token',
+        service_account_impersonation_url:
+            'https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' +
+            serviceAccountEmail + ':generateAccessToken',
+        subject_token_supplier: {
+            getSubjectToken: function () {
+                return vercelOidcToken;
+            }
+        }
+    });
+    if (!authClient) {
+        throw new Error('Could not initialize Google Cloud Workload Identity credentials.');
+    }
+    return authClient;
 }
 
 async function verifyAndroidIntegrity(request) {
@@ -141,7 +139,7 @@ async function verifyAndroidIntegrity(request) {
     if (typeof integrityToken !== 'string' || !integrityToken) return false;
     if (!request.body || typeof request.body !== 'object') return false;
 
-    var client = await getPlayIntegrityClient();
+    var client = getPlayIntegrityClient(request);
     var decodedResponse;
     try {
         decodedResponse = await client.request({
@@ -151,6 +149,13 @@ async function verifyAndroidIntegrity(request) {
         });
     } catch (error) {
         var status = error && error.response && error.response.status;
+        var googleMessage = error && error.response && error.response.data &&
+            error.response.data.error && error.response.data.error.message;
+        console.error('Play Integrity token decode failed:', {
+            status: status || null,
+            code: error && error.code ? error.code : null,
+            message: googleMessage || (error && error.message) || 'Unknown verification error.'
+        });
         if (status === 400 || status === 401) return false;
         throw error;
     }
