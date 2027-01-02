@@ -21,6 +21,8 @@ var GROQ_MODEL_ID = 'qwen/qwen3.8-27b';
 var GROQ_ENDPOINT = 'https://api.groq.com/openai/v1/chat/completions';
 var PLAY_INTEGRITY_API = 'https://playintegrity.googleapis.com/v1';
 var PLAY_INTEGRITY_PACKAGE = 'com.stenoip.oodles';
+// Allow the GitHub APK's non-Play verdict only when its release signing cert matches.
+var PLAY_INTEGRITY_RELEASE_CERTIFICATE_SHA256 = 'qt_Y0sc155T33VaP5guBnpDyZRU4azunOTQdWFPxbiA';
 var ANDROID_APP_ORIGIN = 'http://localhost';
 var INTEGRITY_TOKEN_MAX_AGE_MS = 5 * 60 * 1000;
 var MAX_CONTEXT_LENGTH = 2000;
@@ -163,8 +165,11 @@ async function verifyAndroidIntegrity(request) {
     var payload = decodedResponse.data && decodedResponse.data.tokenPayloadExternal;
     var details = payload && payload.requestDetails;
     var appIntegrity = payload && payload.appIntegrity;
+    var certificateDigests = appIntegrity && appIntegrity.certificateSha256Digest;
     var issuedAt = details && Number(details.timestampMillis);
     var expectedHash = sha256Base64Url(JSON.stringify(request.body));
+    var trustedReleaseCertificate = Array.isArray(certificateDigests) &&
+        certificateDigests.includes(PLAY_INTEGRITY_RELEASE_CERTIFICATE_SHA256);
 
     return Boolean(
         details &&
@@ -174,7 +179,9 @@ async function verifyAndroidIntegrity(request) {
         Math.abs(Date.now() - issuedAt) <= INTEGRITY_TOKEN_MAX_AGE_MS &&
         appIntegrity &&
         appIntegrity.packageName === PLAY_INTEGRITY_PACKAGE &&
-        appIntegrity.appRecognitionVerdict === 'PLAY_RECOGNIZED'
+        (appIntegrity.appRecognitionVerdict === 'PLAY_RECOGNIZED' ||
+            appIntegrity.appRecognitionVerdict === 'UNRECOGNIZED_VERSION') &&
+        trustedReleaseCertificate
     );
 }
 
